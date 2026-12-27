@@ -2001,6 +2001,7 @@ class WorktreeFlow:
         sprint_board: Callable[[], bool] | None = None,
         hard_stop: Callable[[], NoReturn] | None = None,
         verify_candidate: Callable[[StoryTask, Path], VerifyOutcome] | None = None,
+        review_gate: Callable[[StoryTask, Path], None] = lambda task, cwd: None,
     ) -> None:
         self.paths = paths
         self.policy = policy
@@ -2037,6 +2038,7 @@ class WorktreeFlow:
         self._ledger_left_out_of_unit_commit = ledger_left_out_of_unit_commit
         # Runs `[verify] commands` on a composed integration candidate
         # (`Engine._verify_integration_candidate`); None skips the candidate verify.
+        self._review_gate = review_gate
         self._verify_candidate = verify_candidate
         # Whether this run keeps a v6 sprint board (`Engine._has_sprint_board`).
         # None reads the persisted source's `SourceTraits.sprint_board`.
@@ -3341,6 +3343,7 @@ class WorktreeFlow:
         return scm.failed_diff_max_mb * 1_048_576
 
     def integrate_unit(self, task: StoryTask, unit: UnitWorkspace) -> None:
+        self._review_gate(task, unit.path)
         self._emit("pre_integrate", task)
         scm = self.policy.scm
         # AWAITING_OPERATOR merges beside DONE: a parked story CARRIES A COMMIT
@@ -4468,6 +4471,7 @@ class WorktreeFlow:
                     task, unit, e, cand.path, cand.target_before, strategy=strategy
                 )
             if head == cand.target_before:
+                self._review_gate(task, cand.path)
                 return cand
             self.journal.append(
                 "target-moved",
@@ -4583,6 +4587,7 @@ class WorktreeFlow:
         and on a replay that finds the merge already landed. Runs inside the
         caller's `integration_guard`. A worker run never reaches it
         (`WorkerIntegrationRefused`)."""
+        self._review_gate(task, unit.path)
         self._refuse_worker_integration(task)
         self.require_target_checked_out(task)
         self.require_target_not_mid_merge(task)

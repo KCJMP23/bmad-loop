@@ -1642,6 +1642,8 @@ class TicketsEngine(CoordinatorFlowMixin, CheckpointFlowMixin, Engine):
         ``built`` or ``done`` plan to a fresh review pass), ``thorough`` per the
         plan's risk, with the base ledger sentence and clauses. The base pins
         ``"append"`` out of the whole prompt; nothing here spells it."""
+        if self.independent_review_required:
+            return self._required_review_prompt(task)
         park = self._operator_park_instruction() if self._review_demotion_parks() else ""
         clauses = [
             c
@@ -2174,6 +2176,9 @@ class TicketsEngine(CoordinatorFlowMixin, CheckpointFlowMixin, Engine):
         left marked instead of reading as a plain commit failure; else None (a
         plan at the target before the window, a legacy state with no latch, or
         a mark HEAD already carries — :meth:`_head_carries`)."""
+        self._required_review_gate(task)
+        if self.independent_review_required and not task.operator_actions:
+            return None
         plan = self._bound_plan(task)
         ticket = task.ticket
         if plan is None or ticket is None or self.paths.shared_store is not None:
@@ -2314,6 +2319,9 @@ class TicketsEngine(CoordinatorFlowMixin, CheckpointFlowMixin, Engine):
         cleared for a shared store, an unbound task, no mark owed (``"never"``,
         not parked), or a plan that cannot be read (the window's own read or mark
         pauses on that fault)."""
+        if self.independent_review_required and not task.operator_actions:
+            self._required_review_gate(task)
+            return
         task.ticket_premark_status = ""
         task.ticket_premark_digest = ""
         if self.paths.shared_store is None:
@@ -2382,6 +2390,9 @@ class TicketsEngine(CoordinatorFlowMixin, CheckpointFlowMixin, Engine):
         is the chokepoint's no-op. A mark that fails is a repair write: it raises
         ``RunPaused`` at ``ticket-tree`` with the latch kept, so the resume marks
         again (:meth:`_replay_post_landing_writes`)."""
+        self._required_review_gate(task)
+        if self.independent_review_required and not task.ticket_park_pending:
+            return
         target = self._post_landing_target(task)
         if not target:
             return
@@ -2589,6 +2600,9 @@ class TicketsEngine(CoordinatorFlowMixin, CheckpointFlowMixin, Engine):
         the merge-back like a commit's; an adoption that owes operator actions is
         refused as it is for T1 (the park conversion owns those). A per-checkout
         store keeps the base adoption, which marks the mount's plan in the window."""
+        self._required_review_gate(task)
+        if self.independent_review_required:
+            return
         if self.paths.shared_store is None or task.ticket is None:
             super()._apply_adoption(task)
             return

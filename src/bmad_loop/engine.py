@@ -36,6 +36,7 @@ from typing import (
     Sequence,
 )
 
+from . import independent_review
 from . import (
     artifact_publication,
     deferredwork,
@@ -1060,7 +1061,13 @@ class Engine:
         registry: PluginRegistry | None = None,
         retro_adapter: CodingCLIAdapter | None = None,
         plugin_grants: GrantSet = GrantSet.empty(),
+        independent_review_required: bool = False,
+        review_authority: independent_review.ReviewAuthority | None = None,
+        review_contract: independent_review.ReviewContract | None = None,
     ):
+        self.independent_review_required = independent_review_required or state.independent_review_required
+        self.review_authority = review_authority
+        self.review_contract = review_contract
         self.paths = paths
         # where code+git work + artifact reads happen. isolation="none" (today's
         # only mode) → the repo root in place; Phase 3 swaps in per-unit worktrees.
@@ -1237,6 +1244,7 @@ class Engine:
             ledger_left_out_of_unit_commit=lambda: self._ledger_left_out_of_unit_commit(),
             sprint_board=lambda: self._has_sprint_board(),
             verify_candidate=lambda task, cwd: self._verify_integration_candidate(task, cwd),
+            review_gate=lambda task, cwd: self._required_review_gate(task, repo=cwd, scope="composition"),
         )
         # Attempt rollback + recovery-ref preservation flow (issue #244 PR 2/2).
         # Same narrow-deps + engine-callbacks pattern as _worktree_flow: `emit` is
@@ -4871,7 +4879,8 @@ class Engine:
         replayed_demotion = resume_result is not None and self._review_demotion_parks()
         if not replayed_demotion and self._park_awaiting_operator(task):
             return
-        if not self.policy.review.enabled and not task.salvage_refile_pending:
+        if (not self.independent_review_required and not self.policy.review.enabled
+                and not task.salvage_refile_pending):
             # review.enabled = false: the bmad-build-auto session's own inline
             # review is the only review; verify the deterministic gates + commit.
             # A latched salvage still owes publication/commit even if the
@@ -4910,6 +4919,7 @@ class Engine:
         if (
             resume_result is None
             and not resumed_loop
+            and not self.independent_review_required
             and self.policy.review.trigger == "recommended"
             and not task.followup_review_recommended
             and not task.salvage_refile_pending
@@ -4948,6 +4958,9 @@ class Engine:
             if resume_result is None:
                 # DW-523: probe before the cycle is charged; a pause here resumes
                 # through the DEV_VERIFY or completed-pass replay arms.
+                if self.independent_review_required:
+                    self._required_review_gate(task, dispatch_session=_session_task_id(
+                        task.story_key, "review", task.review_cycle + 1, task.generation))
                 self._gate_dispatch(task, "review")
                 if spend_pending:
                     task.followup_reviews_spent += 1
@@ -4972,7 +4985,8 @@ class Engine:
                 # marker past the adapter's launch-mtime floor and end the review
                 # on its first result-less Stop (issue #160). Non-replay branch
                 # only — the replay path above launches no session.
-                snapshot = self._reset_spec_for_review(task)
+                snapshot = (None if self.independent_review_required
+                            else self._reset_spec_for_review(task))
                 result = self._run_session(
                     task,
                     role="review",
@@ -5759,6 +5773,7 @@ class Engine:
         # hook enforces only reports written on or after it. The COMMITTING
         # save below persists it, so `_finalize_commit_phase` on a resume reads
         # this stamp and never re-stamps (it never re-runs the gate either).
+        self._required_review_gate(task)
         task.gate_started_at = time.time()
         if self._run_workflows("pre_commit_gate", task, task.review_cycle):
             return
@@ -5794,6 +5809,7 @@ class Engine:
         record regenerated across midnight carries a new ``parked_at``).
         ``commit_sha`` is stamped only here and is write-only (never routing),
         so the empty persisted value is harmless."""
+        self._required_review_gate(task)
         message = self._commit_message(task)
         # pre_commit: a plugin may rewrite the commit message or escalate (pause).
         # A defer/skip veto would have to unwind a COMMITTING task (no legal move
@@ -5854,14 +5870,18 @@ class Engine:
             if legacy_commit_replay:
                 sha = task.commit_sha
             else:
-                sha = verify.finalize_commit(
-                    self.workspace.root,
-                    task.baseline_commit,
-                    message,
-                    staged_validator=staged_validator,
-                    committed_validator=committed_validator,
-                    exclude_paths=self._unit_commit_excluded_paths(task),
-                )
+                if self.independent_review_required:
+                    self._required_review_gate(task)
+                    sha = verify.rev_parse_head(self.workspace.root)
+                else:
+                    sha = verify.finalize_commit(
+                        self.workspace.root,
+                        task.baseline_commit,
+                        message,
+                        staged_validator=staged_validator,
+                        committed_validator=committed_validator,
+                        exclude_paths=self._unit_commit_excluded_paths(task),
+                    )
             task.commit_sha = sha or task.baseline_commit
             # the corrected spec is now durable in HEAD; later attempts need no
             # special preservation, so drop the re-drive latch. The restored diff
@@ -5896,6 +5916,7 @@ class Engine:
             # COMMITTING, so a resume re-drives this window over the written plan.
             self._undo_terminal_plan_write(task, plan_undo)
             raise
+        self._required_review_gate(task)
         if task.dw_ids and task.worktree_path:
             self._worktree_flow.prepare_publication(task, self.workspace.paths)
         # Final-phase rule (`StoryTask.landing_phase`): AWAITING_OPERATOR iff the
@@ -5907,6 +5928,9 @@ class Engine:
         # on the target, and the integration lane moves it to the landing phase
         # after the merge-back. The commit-time rows below are journaled either
         # way, exactly as before the split.
+        if self.independent_review_required:
+            self._emit("post_commit", task)
+            self._required_review_gate(task)
         advance(task, Phase.BUILT if task.worktree_path else task.landing_phase)
         if task.operator_actions:
             # The durable record of what a human owes: the actions themselves,
@@ -5925,7 +5949,8 @@ class Engine:
             self._notify_park(task)
         else:
             self.journal.append("story-done", story_key=task.story_key, commit=task.commit_sha)
-        self._emit("post_commit", task)
+        if not self.independent_review_required:
+            self._emit("post_commit", task)
         self._save()
         # In place the code is on the target now; under isolation it lands with
         # the merge-back (`WorktreeFlow.integrate_unit`), which makes this call.
@@ -6716,6 +6741,9 @@ class Engine:
         spec that is gone, cannot be rewritten, or does not read back at the
         target is not adoptable: the task re-escalates (COMMITTING→ESCALATED is
         legal; ``_escalate`` spends the latch), which pauses the run."""
+        self._required_review_gate(task)
+        if self.independent_review_required:
+            return
         spec_file = task.spec_file or ""
         spec = verify.resolve_spec_path(spec_file, self.workspace.paths) if spec_file else None
         if spec is None or not spec.is_file():
@@ -6803,6 +6831,9 @@ class Engine:
         the attempt's tree and spec for the operator, who repairs the row and then
         adopts or re-drives; ``board_advance_intended`` stays unset because no board
         holds the advance."""
+        self._required_review_gate(task)
+        if self.independent_review_required:
+            return
         if not self._generic_dev():
             return
         spec_file = result_mapping(result_json).get("spec_file")
@@ -9843,6 +9874,39 @@ class Engine:
             self._accept_review_artifact_source(task)
         return outcome
 
+    @property
+    def independent_review_required(self) -> bool:
+        state = getattr(self, "state", None)
+        return self._independent_review_required or bool(state and state.independent_review_required)
+
+    @independent_review_required.setter
+    def independent_review_required(self, value: bool) -> None:
+        self._independent_review_required = value or getattr(self, "_independent_review_required", False)
+
+    def _required_review_gate(self, task: StoryTask, *, repo: Path | None = None,
+                              scope: str = "source", dispatch_session: str | None = None) -> None:
+        if not self.independent_review_required:
+            return
+        try:
+            if scope == "composition":
+                raise independent_review.ReviewRefused("exact composition authority unavailable")
+            independent_review.consume(
+                repo or self.workspace.root, self.review_contract, self.review_authority,
+                scope=scope, run=self.state.run_id, unit=task.story_key,
+                dispatch_session=dispatch_session,
+            )
+        except independent_review.ReviewRefused as exc:
+            reason = f"independent review required: {exc}"
+            self.journal.append("independent-review-refused", story_key=task.story_key, reason=reason)
+            self._save()
+            gates.notify(self.policy, self.run_dir, "independent review held", reason)
+            raise RunPaused(reason, PAUSE_ESCALATION, task.story_key) from exc
+
+    def _required_review_prompt(self, task: StoryTask) -> str:
+        return (f"/bmad-code-review candidate {verify.rev_parse_head(self.workspace.root)} "
+                f"unit {task.story_key}. Report the exact verdict and evidence. "
+                "Never mark the story or ticket done.")
+
     def _review_prompt(self, task: StoryTask) -> str:
         # Re-invoking bmad-build-auto on a `done` spec resets review_loop_iteration
         # and routes to step-04 for a fresh independent review pass (BMAD-METHOD
@@ -9872,6 +9936,8 @@ class Engine:
         # board-before-park order the dev seam keeps. Default prompt unchanged.
         # The environment-claim clause (DW-523, only while probes are configured)
         # sits just before it, as on the dev seam.
+        if self.independent_review_required:
+            return self._required_review_prompt(task)
         park = self._operator_park_instruction() if self._review_demotion_parks() else ""
         clauses = [
             c
@@ -10185,6 +10251,10 @@ class Engine:
     ) -> SessionResult:
         # A session may change the environment a probe pass vouched for, so no
         # pass survives a launch (DW-523) — nor a green verify pass (#1002).
+        if self.independent_review_required and role == "review":
+            self._required_review_gate(task, dispatch_session=_session_task_id(
+                task.story_key, label if label else role, seq, task.generation))
+            prompt = self._required_review_prompt(task)
         self._env_probes_fresh_root = None
         self._invalidate_verify_reuse("session-launched")
         # ``label`` names a non-standard session (a plugin-provided workflow) so
@@ -10379,6 +10449,10 @@ class Engine:
             self._commit_engine_ledger(task, site=role)
         if prelaunch_validator is not None:
             prelaunch_validator()
+        if self.independent_review_required and role == "review":
+            self._required_review_gate(task, dispatch_session=task_id)
+            if prompt != self._required_review_prompt(task):
+                raise RunPaused("independent review prompt changed", PAUSE_ESCALATION, task.story_key)
         # Where the final prompt's skill lives (#770), read off the post-gate text
         # like `expected_spec` below so a plugin rewrite cannot desynchronize them:
         # the `{skill_dir}` a profile template spells, and — only under
@@ -12882,6 +12956,9 @@ class Engine:
         cost of the honest record is the next run re-picking the story — the #350
         behavior, minus the false claim that it was fixed.
         """
+        self._required_review_gate(task)
+        if self.independent_review_required:
+            return
         target = task.board_advance_intended
         if not target:
             return
@@ -14059,6 +14136,7 @@ class Engine:
                 task.clock_close(now)
             else:
                 task.clock_bank(now)
+        self.state.independent_review_required = self.independent_review_required
         save_state(self.run_dir, self.state)
 
     def _work_clock_open(self, task: StoryTask, *, restart: bool) -> None:

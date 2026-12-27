@@ -1963,6 +1963,7 @@ class RunState:
     epic_filter: int | None = None
     story_filter: str | None = None
     max_stories: int | None = None
+    independent_review_required: bool = False
     paused_reason: str | None = None
     paused_stage: str | None = None
     paused_story_key: str | None = None
@@ -2418,11 +2419,14 @@ class RunState:
         }
         if self.worker_carry is not None:
             d["worker_carry"] = dict(self.worker_carry)  # present-only
+        if self.independent_review_required:
+            d["independent_review_required"] = True
         return d
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "RunState":
         return cls(
+            independent_review_required=bool(d.get("independent_review_required", False)),
             run_id=d["run_id"],
             project=d["project"],
             repo_root=str(d.get("repo_root", "")),
