@@ -36,7 +36,7 @@ def test_required_resume_and_adoption_refuse_without_authority(project, boundary
     engine, _ = make_engine(project, [])
     engine.independent_review_required = True
     task = StoryTask(story_key="1-1-a", epic=1, phase=Phase.COMMITTING)
-    write_spec(spec_path(project, task.story_key), status="done")
+    write_spec(spec_path(project, task.story_key), status="done", baseline="0" * 40)
     task.spec_file = str(spec_path(project, task.story_key))
     engine.state.tasks[task.story_key] = task
     with pytest.raises(RunPaused, match="independent review"):
