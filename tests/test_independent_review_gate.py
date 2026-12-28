@@ -360,3 +360,28 @@ def test_index_guard_ablation_exposes_hidden_content(admitted, monkeypatch, flag
     monkeypatch.setattr(verify, "capture_index_flags", without_unread)
     with pytest.raises(pytest.fail.Exception, match="DID NOT RAISE"):
         test_ambiguous_index_flags_cannot_hide_changed_candidate(admitted, flag)
+
+
+@pytest.mark.parametrize("pair", ["builder-reviewer", "builder-patch-reviewer", "patcher-patch-reviewer"])
+def test_distinct_subjects_with_equal_issuer_family_are_refused(admitted, pair):
+    engine, _, _, _, issuer = admitted
+    if pair == "builder-reviewer":
+        check(admitted)
+        contract = engine.review_contract
+        session = contract.reviewer_session
+        other = issuer.identities[contract.builder_session]
+        expected = "reviewer is not independent of builder"
+    else:
+        test_ordered_patch_producer_consumer_crossing(admitted, "valid")
+        session = "third"
+        other = issuer.identities["builder" if pair == "builder-patch-reviewer" else "patcher"]
+        expected = ("patch reviewer family is not independent" if pair == "builder-patch-reviewer"
+                    else "patch reviewer is the patcher")
+    issuer.identities[session] = Identity("distinct-review-subject", other.family)
+    assert issuer.identities[session].subject != other.subject
+    assert issuer.identities[session].family == other.family
+    with pytest.raises(RunPaused, match=expected):
+        check(admitted)
+    # Changing only the issuer-resolved family restores acceptance of the same evidence.
+    issuer.identities[session] = Identity("distinct-review-subject", "family-independent")
+    check(admitted)
