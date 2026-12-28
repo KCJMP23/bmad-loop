@@ -5380,6 +5380,7 @@ class Engine:
         ship unverified work; a timeout that produced no review result neither
         re-arms ``followup_review_recommended`` nor spends a damping grant — the
         outstanding recommendation is refiled to deferred work instead."""
+        self._required_review_gate(task)
         if self._isolated or task.worktree_path or not task.spec_file:
             return False
         spec_path = Path(task.spec_file)
