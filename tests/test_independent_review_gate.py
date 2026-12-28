@@ -1,11 +1,23 @@
 """Required receipt boundary checks using sandbox repositories and scripted sessions."""
 
+from dataclasses import replace
+
 import pytest
-from conftest import dev_effect, review_effect, write_sprint, write_spec, spec_path
+from conftest import dev_effect, git, review_effect, spec_path, write_spec, write_sprint
 from test_engine import make_engine
 
-from bmad_loop.engine import RunPaused
+from bmad_loop.adapters.base import SessionResult
+from bmad_loop.engine import RunPaused, _session_task_id
+from bmad_loop.independent_review import (
+    Identity,
+    Patch,
+    ReviewContract,
+    ReviewReceipt,
+    RuntimeProof,
+    WorkflowPin,
+)
 from bmad_loop.model import Phase, StoryTask
+from bmad_loop.plugins.digest import read_tree
 
 
 def test_required_mode_without_authority_never_accepts(project):
@@ -23,8 +35,6 @@ def test_required_mode_without_authority_never_accepts(project):
 def test_required_review_prompt_uses_official_skill_and_full_candidate(project):
     engine, _ = make_engine(project, [])
     engine.independent_review_required = True
-    from conftest import git
-
     candidate = git(project.repo_root, "rev-parse", "HEAD").strip()
     task = StoryTask(story_key="1-1-a", epic=1)
     prompt = engine._review_prompt(task)
@@ -42,19 +52,6 @@ def test_required_resume_and_adoption_refuse_without_authority(project, boundary
     engine.state.tasks[task.story_key] = task
     with pytest.raises(RunPaused, match="independent review"):
         getattr(engine, boundary)(task)
-
-
-from dataclasses import replace
-
-from conftest import git
-
-from bmad_loop.independent_review import (
-    Identity, Patch, ReviewContract, ReviewReceipt, RuntimeProof,
-    WorkflowPin,
-)
-from bmad_loop.plugins.digest import read_tree
-from bmad_loop.adapters.base import SessionResult
-from bmad_loop.engine import _session_task_id
 
 
 class SyntheticIssuer:
@@ -314,3 +311,19 @@ def test_refusal_checks_fail_when_consumer_is_ablated(admitted, monkeypatch, cas
     monkeypatch.setattr(independent_review, "consume", lambda *a, **kw: None)
     with pytest.raises(pytest.fail.Exception, match="DID NOT RAISE"):
         test_untrusted_or_incomplete_evidence_holds(admitted, case)
+
+
+def test_timeout_salvage_holds_before_claiming_commit(project, monkeypatch):
+    from bmad_loop.model import VerifyOutcome
+    engine, _ = make_engine(project, [])
+    task = StoryTask(story_key="1-1-a", epic=1, phase=Phase.REVIEW_VERIFY)
+    plan = spec_path(project, task.story_key)
+    write_spec(plan, status="done", baseline=git(project.repo_root, "rev-parse", "HEAD").strip())
+    task.spec_file = str(plan)
+    engine.state.tasks[task.story_key] = task
+    engine.independent_review_required = True
+    monkeypatch.setattr(engine, "_review_verify_gate", lambda *a, **kw: VerifyOutcome(ok=True))
+    with pytest.raises(RunPaused, match="independent review"):
+        engine._salvage_review_timeout(task, SessionResult(status="timeout"))
+    assert not any(row["kind"] == "review-timeout-salvage" for row in engine.journal.entries())
+    assert task.phase != Phase.DONE

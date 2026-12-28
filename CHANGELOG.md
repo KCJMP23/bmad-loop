@@ -9,11 +9,6 @@ breaking changes may land in a minor release.
 
 ### Added
 
-- Add an opt-in host-injected independent review receipt gate. Required mode
-  binds review, workflow inventory and runtime evidence to the full candidate,
-  holds missing composition authority and preserves manual ticket acceptance.
-  No production issuer or settings activation is provided.
-
 - Build up to `[scm] max_parallel` tickets at once in tickets mode under worktree
   isolation. Each ticket runs in its own worker run, worktree and agent session, is
   admitted once its `after` prerequisites have landed, and lands on the target in dispatch
