@@ -327,3 +327,23 @@ def test_timeout_salvage_holds_before_claiming_commit(project, monkeypatch):
         engine._salvage_review_timeout(task, SessionResult(status="timeout"))
     assert not any(row["kind"] == "review-timeout-salvage" for row in engine.journal.entries())
     assert task.phase != Phase.DONE
+
+
+@pytest.mark.parametrize("flag", ["--assume-unchanged", "--skip-worktree"])
+def test_ambiguous_index_flags_cannot_hide_changed_candidate(admitted, flag):
+    engine, _, task, contract, _ = admitted
+    repo = engine.workspace.root
+    source = repo / "src.txt"
+    git(repo, "update-index", flag, "--", source.name)
+    source.write_text("changed after the issued receipt\n", encoding="utf-8")
+    assert git(repo, "status", "--porcelain", "--untracked-files=all") == ""
+    assert git(repo, "rev-parse", "HEAD").strip() == contract.candidate
+    index = repo / ".git" / "index"
+    before = index.read_bytes()
+    try:
+        with pytest.raises(RunPaused, match="index"):
+            engine._finalize_commit_phase(task)
+        assert task.phase != Phase.DONE
+    finally:
+        assert index.read_bytes() == before
+        assert source.read_text(encoding="utf-8") == "changed after the issued receipt\n"
