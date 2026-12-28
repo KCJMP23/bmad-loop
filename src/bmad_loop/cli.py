@@ -7033,6 +7033,18 @@ def _sweep_dry_run(
     return 0
 
 
+def _checkpoint_cli_unavailable(state: RunState, policy: policy_mod.Policy) -> bool:
+    # Resume and resolve can record approvals and launch sessions before Engine
+    # construction. Neither CLI path has an injected publisher.
+    if (
+        state.finalization_mode == "preserve-checkpoints"
+        or policy.scm.finalization_mode == "preserve-checkpoints"
+    ):
+        print("cannot drive checkpoint publication without a trusted publisher", file=sys.stderr)
+        return True
+    return False
+
+
 def _prepare_resume_locked(project: Path, run_dir: Path, *, accept_baseline: bool = False):
     """Publish resume state while the caller holds this run's state lock.
 
@@ -7065,6 +7077,9 @@ def _prepare_resume_locked(project: Path, run_dir: Path, *, accept_baseline: boo
         )
         return 1
     state = load_state(run_dir)
+    pol = policy_mod.load(_policy_path(project))
+    if _checkpoint_cli_unavailable(state, pol):
+        return 1
     if state.finished:
         print(f"run {run_dir.name} already finished", file=sys.stderr)
         return 1
@@ -7108,7 +7123,6 @@ def _prepare_resume_locked(project: Path, run_dir: Path, *, accept_baseline: boo
     # every side effect: a config that no longer names the parent refuses here
     # (BmadConfigError).
     run_paths = runs.paths_for_state(paths, state)
-    pol = policy_mod.load(_policy_path(project))
     # A worker resumes only as it launched: `_finish_inflight`'s restart arm would
     # otherwise drive its unit in the main checkout. Ahead of every side effect.
     if state.worker_of and (refusal := _worker_isolation_refusal(pol)) is not None:
@@ -8302,6 +8316,9 @@ def cmd_resolve(args: argparse.Namespace) -> int:
         )
         return 1
     state = load_state(run_dir)
+    pol = policy_mod.load(_policy_path(project))
+    if _checkpoint_cli_unavailable(state, pol):
+        return 1
     # Ahead of every side effect, for `_resume_paused_run`'s source gate: re-arming
     # (or even `--no-resume`) a run this version cannot drive mutates it, and the
     # resolve session would be spent before the resume refused.
@@ -8425,8 +8442,6 @@ def cmd_resolve(args: argparse.Namespace) -> int:
     # every entry refusal above, so an operator is refused now, not hours later.
     if getattr(args, "at_reset", False):
         return _resolve_at_reset(args, project, run_dir, state)
-
-    pol = policy_mod.load(_policy_path(project))
 
     # intent-gap patch-restore latch (#2564), explicit-flag path: everything about
     # it (isolation mode, path containment) is knowable NOW — validate before the

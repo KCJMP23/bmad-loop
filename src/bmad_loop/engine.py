@@ -98,6 +98,7 @@ from .model import (
     PAUSE_EPIC_BOUNDARY,
     PAUSE_ESCALATION,
     PAUSE_SPEC_APPROVAL,
+    PAUSE_STORY_CHECKPOINT,
     PAUSE_STORY_GATE,
     SWEEP_REFUSED_DIRTY,
     SWEEP_REFUSED_FAILED,
@@ -1564,6 +1565,12 @@ class Engine:
                     story_key=pause.story_key,
                     **pause_extras,
                 )
+                if pause.stage == PAUSE_STORY_CHECKPOINT and pause.story_key:
+                    completed = self.state.tasks.get(pause.story_key)
+                    if completed is not None and completed.phase == Phase.DONE:
+                        # The teardown save records the delivered pause and
+                        # discharges its duty in the same transaction.
+                        completed.checkpoint_completion_pending = False
             except RunStopped as stop:
                 self._close_work_clocks()
                 if stop.graceful:
@@ -2215,7 +2222,7 @@ class Engine:
             self.journal.append("story-start", story_key=story.key)
             self._save()
             self._run_story(task)
-            self._after_story(task)
+            self._complete_story(task)
 
     def _worker_loop(self) -> None:
         """A worker run's whole loop (`workerrun`): bind the seeded unit
@@ -3499,7 +3506,7 @@ class Engine:
             # a resumed story that just reached DONE gets the same post-story hook
             # the _loop path fires (e.g. the stories-mode done_checkpoint pause),
             # after any worktree integration above — no-op in the base engine.
-            self._after_story(task)
+            self._complete_story(task)
 
     def _pending_salvage_session(self, task: StoryTask) -> tuple[str, SessionResult] | None:
         """Retry only a latched current review timeout, through normal salvage.
@@ -5449,6 +5456,13 @@ class Engine:
                 # review loop's own verify-failed routing).
                 self._escalate_outcome(task, outcome, role="review")
             return False
+        if self._checkpoint_publisher is not None:
+            # Never announce a salvage or write a ledger entry claiming success
+            # before the host confirms the exact reviewed target.
+            if task.followup_review_recommended:
+                self._escalate(task, "checkpoint salvage requires follow-up review")
+            self._commit(task)
+            return True
         refiled: str | None = None
         if task.followup_review_recommended:
             # Refile BEFORE _commit so the ledger edit squashes into the story
@@ -5755,6 +5769,10 @@ class Engine:
         mode = scm.finalization_mode
         state = self.state
         self._checkpoint_publisher = publisher
+        try:
+            state.validate_checkpoint_intents()
+        except ValueError as exc:
+            raise PolicyError("invalid checkpoint intent") from exc
         pending = pending_checkpoints(state)
         if pending and (len(pending) != 1 or pending[0].phase != Phase.COMMITTING):
             raise PolicyError("unresolved checkpoint publication prevents dispatch or restart")
@@ -5777,6 +5795,7 @@ class Engine:
             or scm.rollback_on_failure
             or self.paths.shared_store is not None
             or self.policy.tickets.mark_done != "never"
+            or self.policy.gates.retrospective == "auto"
             or state.accept_baseline
             or state.run_type != "story"
             or state.worker_of
@@ -5894,11 +5913,11 @@ class Engine:
                     checkpoint_operation=operation,
                     checkpoint_stamped=task.commit_sha is not None,
                 )
-            except (RunStopped, RunPaused, verify.GitError):
+            except (RunStopped, verify.GitError):
                 raise
-            except Exception as exc:
+            except Exception:
                 # Transport messages can contain credentials.
-                raise verify.GitError(f"checkpoint publisher failed ({type(exc).__name__})") from exc
+                raise verify.GitError("checkpoint publisher failed") from None
             if sha != operation.target:
                 raise verify.GitError("checkpoint target was not confirmed")
 
@@ -5939,8 +5958,16 @@ class Engine:
             except verify.GitError as exc:
                 self._escalate(task, str(exc))
                 raise
-            task.checkpoint_operation = asdict(operation)
-        advance(task, Phase.COMMITTING)
+            try:
+                task.checkpoint_operation = asdict(operation)
+                advance(task, Phase.COMMITTING)
+            except BaseException:
+                # Teardown saves even on a signal during the transition.
+                if task.phase != Phase.COMMITTING:
+                    task.checkpoint_operation = None
+                raise
+        else:
+            advance(task, Phase.COMMITTING)
         task.salvage_refile_pending = False
         # Latched in the COMMITTING save itself, so no crash window between here
         # and the mark after landing can lose it.
@@ -6092,6 +6119,10 @@ class Engine:
         # on the target, and the integration lane moves it to the landing phase
         # after the merge-back. The commit-time rows below are journaled either
         # way, exactly as before the split.
+        if self._checkpoint_publisher is not None:
+            # A restart cannot infer whether an interrupted callback ran.
+            # Keep dispatch held until the final story checkpoint returns or pauses.
+            task.checkpoint_completion_pending = True
         advance(task, Phase.BUILT if task.worktree_path else task.landing_phase)
         if self._checkpoint_publisher is not None:
             # A failed terminal save must leave no success announcement to replay.
@@ -8975,6 +9006,12 @@ class Engine:
         else:
             self._escalate(task, decision.reason)
 
+    def _complete_story(self, task: StoryTask) -> None:
+        self._after_story(task)
+        if task.checkpoint_completion_pending:
+            task.checkpoint_completion_pending = False
+            self._save()
+
     def _after_story(self, task: StoryTask) -> None:
         """Hook fired once a story is fully processed and (under isolation)
         integrated — from _loop after _run_story and from _finish_inflight after a
@@ -10362,6 +10399,12 @@ class Engine:
         override = envvars.session_timeout_s()
         return override if override is not None else default_s
 
+    def _check_checkpoint_dispatch(self, task: StoryTask) -> None:
+        if self._checkpoint_publisher is not None:
+            if pending_checkpoints(self.state):
+                raise RunPaused("unresolved checkpoint publication", PAUSE_ESCALATION, task.story_key)
+            self._bind_finalization(self._checkpoint_publisher)
+
     def _run_session(
         self,
         task: StoryTask,
@@ -10376,10 +10419,7 @@ class Engine:
         *,
         commit_engine_ledger: bool = False,
     ) -> SessionResult:
-        if self._checkpoint_publisher is not None:
-            if pending_checkpoints(self.state):
-                raise RunPaused("unresolved checkpoint publication", PAUSE_ESCALATION, task.story_key)
-            self._bind_finalization(self._checkpoint_publisher)
+        self._check_checkpoint_dispatch(task)
         # A session may change the environment a probe pass vouched for, so no
         # pass survives a launch (DW-523) — nor a green verify pass (#1002).
         self._env_probes_fresh_root = None
@@ -10680,6 +10720,7 @@ class Engine:
             skill_dir=skill_dir,
             user_skill_ids=user_skill_ids,
         )
+        self._check_checkpoint_dispatch(task)
         self.journal.set_active_log(task_id)
         for skill, root, version in user_skill_rows:
             self.journal.append(

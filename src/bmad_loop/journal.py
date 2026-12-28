@@ -589,7 +589,15 @@ def save_state(
             state.finalization_mode != "preserve-checkpoints" or not state.checkpoint_version
         ):
             raise UnconfinedWriteError("checkpoint publication requires persisted intent")
+        if state.finalization_mode != "preserve-checkpoints" and (
+            state.checkpoint_version or state.finalization_revision
+        ):
+            raise UnconfinedWriteError("checkpoint mode changed before save")
         if state.finalization_mode == "preserve-checkpoints":
+            try:
+                state.validate_checkpoint_intents()
+            except ValueError as exc:
+                raise UnconfinedWriteError("invalid checkpoint intent") from exc
             # The same lock covers the version comparison and replacement.
             # Publication itself is fenced at the destination by the publisher.
             root = pinned_root_identity(run_dir)
@@ -613,6 +621,14 @@ def save_state(
                     or saved.finalization_revision != state.finalization_revision
                 ):
                     raise UnconfinedWriteError("checkpoint state changed before save")
+                for key, prior in saved.tasks.items():
+                    current = state.tasks.get(key)
+                    if prior.checkpoint_operation is not None and (
+                        current is None
+                        or current.checkpoint_operation != prior.checkpoint_operation
+                        or current.baseline_commit != prior.baseline_commit
+                    ):
+                        raise UnconfinedWriteError("checkpoint intent changed before save")
                 if checkpoint_append is not None:
                     # Only bounded publication and readback. No workflow, session
                     # or operator wait may run under this transaction.

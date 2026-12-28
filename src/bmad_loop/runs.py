@@ -5390,8 +5390,11 @@ def not_escalation_pause_message(run_id: str, paused_stage: str | None) -> str:
 def pending_checkpoints(state: RunState) -> list[StoryTask]:
     """An unresolved publication may still change the ref, even after escalation."""
     return [
-        task for task in state.tasks.values()
-        if task.checkpoint_operation is not None and task.phase != Phase.DONE
+        task
+        for task in state.tasks.values()
+        if task.checkpoint_completion_pending
+        or (task.checkpoint_operation is not None and task.phase != Phase.DONE)
+        or (state.finalization_mode == "preserve-checkpoints" and task.phase == Phase.COMMITTING)
     ]
 
 

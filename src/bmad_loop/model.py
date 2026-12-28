@@ -25,6 +25,23 @@ from typing import Any, cast
 from .mountpaths import project_offset, rebased_project
 
 
+@dataclass(frozen=True)
+class CheckpointOperation:
+    """One authorized append. Destination is a stable identifier without credentials."""
+
+    run_id: str
+    story_key: str
+    baseline: str
+    operation_id: str
+    destination: str
+    ref: str
+    expected: str
+    claim: str
+    tests: str
+    candidate: str
+    target: str
+
+
 class Phase(StrEnum):
     PENDING = "pending"
     DEV_RUNNING = "dev-running"
@@ -814,6 +831,8 @@ class StoryTask:
     commit_sha: str | None = None
     # The immutable, externally admitted append. Never derive this from HEAD on resume.
     checkpoint_operation: dict[str, str] | None = None
+    # A terminal save precedes the completion event, hook and story checkpoint.
+    checkpoint_completion_pending: bool = False
     # the external, human-only actions this story still owes when it parks at
     # Phase.AWAITING_OPERATOR — one free-text instruction per entry, as the dev
     # session enumerated them in the spec's `operator_actions:` frontmatter.
@@ -1345,6 +1364,7 @@ class StoryTask:
             ),
             "commit_sha": self.commit_sha,
             "checkpoint_operation": self.checkpoint_operation,
+            "checkpoint_completion_pending": self.checkpoint_completion_pending,
             "operator_actions": self.operator_actions,
             "defer_reason": self.defer_reason,
             "env_fault_site": self.env_fault_site,
@@ -1666,6 +1686,7 @@ class StoryTask:
             dispatched_spec_snapshot=dispatched_spec_snapshot,
             commit_sha=d.get("commit_sha"),
             checkpoint_operation=d.get("checkpoint_operation"),
+            checkpoint_completion_pending=d.get("checkpoint_completion_pending", False),
             operator_actions=[str(a) for a in d.get("operator_actions", [])],
             defer_reason=d.get("defer_reason"),
             env_fault_site=d.get("env_fault_site"),
@@ -2430,9 +2451,34 @@ class RunState:
             d["worker_carry"] = dict(self.worker_carry)  # present-only
         return d
 
+    def validate_checkpoint_intents(self) -> None:
+        if self.finalization_mode != "preserve-checkpoints":
+            return
+        for key, task in self.tasks.items():
+            raw = task.checkpoint_operation
+            if type(task.checkpoint_completion_pending) is not bool:
+                raise ValueError("invalid checkpoint completion state")
+            if raw is None:
+                if task.phase in (Phase.COMMITTING, Phase.DONE) or task.checkpoint_completion_pending:
+                    raise ValueError("missing checkpoint intent")
+                continue
+            try:
+                op = CheckpointOperation(**raw)
+            except TypeError:
+                raise ValueError("malformed checkpoint intent") from None
+            if (
+                not all(isinstance(v, str) and v.strip() for v in raw.values())
+                or op.run_id != self.run_id
+                or op.story_key != key
+                or task.story_key != key
+                or task.baseline_commit not in (op.baseline, op.claim)
+                or (task.phase == Phase.DONE and task.commit_sha != op.target)
+            ):
+                raise ValueError("invalid checkpoint intent")
+
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "RunState":
-        return cls(
+        state = cls(
             run_id=d["run_id"],
             project=d["project"],
             repo_root=str(d.get("repo_root", "")),
@@ -2501,6 +2547,8 @@ class RunState:
             overlap_latched=_str_list_from(d.get("overlap_latched")),
             tasks={k: StoryTask.from_dict(t) for k, t in d.get("tasks", {}).items()},
         )
+        state.validate_checkpoint_intents()
+        return state
 
 
 @dataclass(frozen=True)

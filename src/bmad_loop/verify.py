@@ -47,6 +47,7 @@ from .frontmatter import (
     read_frontmatter,
     status_of,
 )
+from .model import CheckpointOperation as CheckpointOperation
 from .model import StoryTask, VerifyOutcome, result_mapping
 from .mountpaths import project_offset
 from .platform_util import (
@@ -11525,23 +11526,6 @@ def commit_story(repo: Path, message: str) -> str:
 
 
 @dataclass(frozen=True)
-class CheckpointOperation:
-    """One authorized append. Destination is a stable identifier without credentials."""
-
-    run_id: str
-    story_key: str
-    baseline: str
-    operation_id: str
-    destination: str
-    ref: str
-    expected: str
-    claim: str
-    tests: str
-    candidate: str
-    target: str
-
-
-@dataclass(frozen=True)
 class CheckpointEvidence:
     operation: CheckpointOperation
     tested: str
@@ -11593,6 +11577,14 @@ def checkpoint_revision() -> str:
 
 
 def _checkpoint_checkout(repo: Path, op: CheckpointOperation) -> None:
+    if _REPO_LOCAL_GIT_ENV.intersection(os.environ):
+        raise GitError("checkpoint requires an unredirected checkout")
+    try:
+        flags = _index_file_flag_words(repo)
+    except IntegrationEvidenceError:
+        raise GitError("checkpoint index flags unavailable") from None
+    if any(int(word, 16) & _UNREAD_INDEX_FLAG_BITS for _, word in flags):
+        raise GitError("checkpoint requires all tracked files to be readable by Git")
     env = _bound_git_env()
     rc, dirt, _ = _git_out(
         repo,
@@ -11605,10 +11597,13 @@ def _checkpoint_checkout(repo: Path, op: CheckpointOperation) -> None:
     )
     if rc or dirt:
         raise GitError("checkpoint requires a clean index and working tree")
-    rc, branch, _ = _git_out(repo, "symbolic-ref", "--no-recurse", "HEAD", env=env)
-    if rc or branch != op.ref or not branch.startswith("refs/heads/"):
+    try:
+        identity = _bound_checkout_identity(repo)
+    except GitError:
+        raise GitError("checkpoint branch unavailable") from None
+    if identity.immediate_ref != op.ref or identity.terminal_ref != op.ref:
         raise GitError("checkpoint branch changed")
-    if rev_parse_head(repo, env=env) != op.target:
+    if identity.oid != op.target:
         raise GitError("checkpoint target changed")
 
 
@@ -11642,8 +11637,24 @@ def _preserve_checkpoints(
     ):
         raise GitError("checkpoint identities or claim, tests and candidate order changed")
 
+    # Grafts can make log report a different ancestry from the stored objects.
+    for parent, child in zip(chain, chain[1:]):
+        raw = git_bytes(repo, "cat-file", "commit", child, env=_bound_git_env())
+        header = raw.stdout.partition(b"\n\n")[0].split(b"\n")
+        parents = [line for line in header if line.startswith(b"parent ")]
+        if raw.returncode or parents != [b"parent " + parent.encode("ascii")]:
+            raise GitError("checkpoint stored parent does not match the chain")
+
+    def invoke(method: Callable[[CheckpointOperation], object]) -> object:
+        # A publisher's GitError can contain transport diagnostics. Only local
+        # verification errors may supply text to the engine's escalation.
+        try:
+            return method(op)
+        except GitError:
+            raise GitError("checkpoint publisher failed") from None
+
     def require_evidence() -> None:
-        evidence = publisher.evidence(op)
+        evidence = invoke(publisher.evidence)
         if (
             not isinstance(evidence, CheckpointEvidence)
             or evidence.operation != op
@@ -11653,7 +11664,7 @@ def _preserve_checkpoints(
             raise GitError("checkpoint lacks exact test and review evidence")
 
     def readback() -> CheckpointReadback:
-        result = publisher.readback(op)
+        result = invoke(publisher.readback)
         if not isinstance(result, CheckpointReadback) or result.operation != op:
             raise GitError("checkpoint operation readback unavailable or mismatched")
         return result
@@ -11662,7 +11673,8 @@ def _preserve_checkpoints(
     result = readback()
     if not already_stamped and result.published is False and result.tip == op.expected:
         _checkpoint_checkout(repo, op)
-        publisher.publish(op)
+        require_evidence()
+        invoke(publisher.publish)
         result = readback()
     if result.published is not True or result.tip != op.target:
         raise GitError("checkpoint publication or remote tip unconfirmed")
