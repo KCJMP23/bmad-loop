@@ -347,3 +347,16 @@ def test_ambiguous_index_flags_cannot_hide_changed_candidate(admitted, flag):
     finally:
         assert index.read_bytes() == before
         assert source.read_text(encoding="utf-8") == "changed after the issued receipt\n"
+
+
+@pytest.mark.parametrize("flag", ["--assume-unchanged", "--skip-worktree"])
+def test_index_guard_ablation_exposes_hidden_content(admitted, monkeypatch, flag):
+    from bmad_loop import verify
+    original = verify.capture_index_flags
+
+    def without_unread(repo, *, exclude):
+        return {**original(repo, exclude=exclude), "unread": {}}
+
+    monkeypatch.setattr(verify, "capture_index_flags", without_unread)
+    with pytest.raises(pytest.fail.Exception, match="DID NOT RAISE"):
+        test_ambiguous_index_flags_cannot_hide_changed_candidate(admitted, flag)

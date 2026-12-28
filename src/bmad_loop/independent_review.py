@@ -85,10 +85,10 @@ def _identity(authority: ReviewAuthority, session: str) -> Identity:
 
 
 def _git(repo: Path, *args: str) -> str:
-    result = verify._run_git(["git", "-C", str(repo), *args], repo)
+    result = verify.git_bytes(repo, *args)
     if result.returncode != 0:
         raise ReviewRefused("candidate inspection failed")
-    return result.stdout
+    return result.stdout.decode("utf-8")
 
 
 def _snapshot(repo: Path, contract: ReviewContract) -> tuple[str, tuple[str, ...]]:
@@ -97,6 +97,8 @@ def _snapshot(repo: Path, contract: ReviewContract) -> tuple[str, tuple[str, ...
         raise ReviewRefused("full candidate identity required")
     if sha != contract.candidate:
         raise ReviewRefused("candidate changed")
+    if verify.capture_index_flags(repo, exclude=())["unread"]:
+        raise ReviewRefused("candidate index contains unread entries")
     if _git(repo, "status", "--porcelain", "--untracked-files=all"):
         raise ReviewRefused("candidate content is dirty")
     if not contract.workflows or len({p.root for p in contract.workflows}) != len(contract.workflows):

@@ -9898,7 +9898,9 @@ class Engine:
             )
         except independent_review.ReviewRefused as exc:
             reason = f"independent review required: {exc}"
-            self.journal.append("independent-review-refused", story_key=task.story_key, reason=reason)
+            self.journal.append(
+                "run-paused", story_key=task.story_key, reason=reason, stage=PAUSE_ESCALATION
+            )
             self._save()
             gates.notify(self.policy, self.run_dir, "independent review held", reason)
             raise RunPaused(reason, PAUSE_ESCALATION, task.story_key) from exc
