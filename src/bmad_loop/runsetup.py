@@ -43,7 +43,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from . import bmadconfig, install
 from . import policy as policy_mod
-from . import runs, ticketstore, worksource
+from . import runs, ticketstore, verify, worksource
 from .checks import Finding
 from .coordinator import coordination_config_ok, stranded_parallel_reason, unsettled_parallel_units
 from .journal import Journal, save_state, state_lock
@@ -932,6 +932,12 @@ def build_run_state(
         run_dir_identity=run_dir_identity,
         started_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
         policy_snapshot=policy.to_dict(),
+        finalization_mode=policy.scm.finalization_mode,
+        finalization_revision=(
+            verify.checkpoint_revision()
+            if policy.scm.finalization_mode == "preserve-checkpoints"
+            else ""
+        ),
         epic_filter=epic_filter,
         story_filter=story_filter,
         max_stories=max_stories,

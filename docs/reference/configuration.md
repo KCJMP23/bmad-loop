@@ -6,6 +6,16 @@ Every key is optional: an unset key takes the default listed below, unknown core
 
 Each `run` and `sweep` snapshots the policy into its run state when it starts, and `resume` re-stamps that snapshot from the current file, so an edit applies to new runs and to the next resume of an existing one.
 
+The finalization mode stays fixed for the life of a run. An existing legacy run can resume with the default `legacy-squash`. The CLI has no trusted checkpoint publisher, so it refuses `preserve-checkpoints` before starting a session.
+
+An embedding host can supply a `CheckpointPublisher` to `Engine` for a single in-place run with rollback disabled, `[tickets] mark_done = "never"` and no shared store. The host must approve the running build and authenticate the exact operation, test and review evidence, and publication readback. The fingerprint checks the Python interpreter and finalization dependencies for changes. The host must independently verify the executable and its dependencies.
+
+A task may start at the baseline or its empty claim. The checkout must be clean and contain an empty claim, a test commit and a candidate in order above the baseline. One precommitted bookkeeping child is allowed with its own test and review evidence. Pending bookkeeping pauses the run. The engine never stages files or creates a commit in this mode.
+
+The publisher must make a bounded, conditional fast-forward from the recorded tip and record the operation atomically. After interruption, the engine checks the same operation and ref. A matching tip alone cannot prove publication. Ambiguous responses, competing updates or changed inputs stop finalization.
+
+An interrupted commit can resume only from its saved operation. A stamp already present requires proof that the remote accepted that exact operation. An unresolved publication escalation blocks re-arm, rollback and new sessions. The host must reconcile the operation with the publisher before any new attempt.
+
 Where a key can be set in more than one place, the first of these wins:
 
 1. An environment variable from the table below, where one exists for the key.
@@ -227,6 +237,7 @@ Git isolation, branching & merge-back.
 | Key | Type | Default | Allowed | Description |
 | --- | --- | --- | --- | --- |
 | `isolation` | string | `"none"` | `none` / `worktree` | none: work in place on the checked-out branch (default) · worktree: run each story in its own git worktree, merge back to the target branch |
+| `finalization_mode` | string | `"legacy-squash"` | `legacy-squash` / `preserve-checkpoints` | legacy-squash combines the session commits and local changes. preserve-checkpoints requires a clean in-place checkout and an injected trusted publisher with exact test and review evidence. The CLI has no publisher and refuses this mode before dispatch. |
 | `branch_per` | string | `"story"` | `run` / `story` | worktree mode: one branch per story, or one shared branch per run (run forces delete-branch off so the shared branch survives) |
 | `target_branch` | string | unset — default: the branch checked out at run start |  | worktree mode: branch all units merge back into (created if missing) |
 | `merge_strategy` | string | `"merge"` | `ff` / `merge` / `squash` | worktree mode: how a unit is composed onto the latest target in its integration candidate before the target fast-forwards — ff, merge, or squash (sweep bundles merge directly) |

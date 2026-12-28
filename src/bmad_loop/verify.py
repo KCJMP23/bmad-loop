@@ -26,7 +26,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from stat import S_ISLNK, S_ISREG
-from typing import Any, Literal, NamedTuple, assert_never, overload
+from typing import Any, Literal, NamedTuple, Protocol, assert_never, overload
 
 import yaml
 
@@ -11524,16 +11524,167 @@ def commit_story(repo: Path, message: str) -> str:
     return rev_parse_head(repo)
 
 
+@dataclass(frozen=True)
+class CheckpointOperation:
+    """One authorized append. Destination is a stable identifier without credentials."""
+
+    run_id: str
+    story_key: str
+    baseline: str
+    operation_id: str
+    destination: str
+    ref: str
+    expected: str
+    claim: str
+    tests: str
+    candidate: str
+    target: str
+
+
+@dataclass(frozen=True)
+class CheckpointEvidence:
+    operation: CheckpointOperation
+    tested: str
+    reviewed: str
+
+
+@dataclass(frozen=True)
+class CheckpointReadback:
+    operation: CheckpointOperation
+    tip: str
+    published: bool
+
+
+class CheckpointPublisher(Protocol):
+    """Trusted host interface. No CLI, repository or agent-provided implementation.
+
+    The host authenticates the loaded build, admission and current passing test
+    and review receipts. It must bound calls and return no evidence on doubt.
+    A negative readback positively confirms this operation may still run. An
+    ambiguous result must raise or return None. Publication must atomically
+    compare the expected tip, append fast-forward only, and record the immutable
+    operation once. A successful retry reads that same record from the target.
+    """
+
+    def supports(self, revision: str) -> bool: ...
+    def operation(self) -> CheckpointOperation: ...
+    def evidence(self, operation: CheckpointOperation) -> CheckpointEvidence | None: ...
+    def readback(self, operation: CheckpointOperation) -> CheckpointReadback | None: ...
+    def publish(self, operation: CheckpointOperation) -> None: ...
+
+
+def checkpoint_revision() -> str:
+    """Continuity of the interpreter and finalization dependencies, subject to host approval."""
+    digest = hashlib.sha256(sys.version.encode())
+    files = [Path(sys.executable)]
+    for name in (
+        "engine", "model", "policy", "runsetup", "verify", "journal", "runs",
+        "statemachine", "platform_util", "tickets_engine", "tickets_source",
+    ):
+        module = sys.modules.get(f"{__package__}.{name}")
+        files.append(
+            Path(module.__file__) if module is not None else Path(__file__).with_name(name + ".py")
+        )
+    for path in files:
+        digest.update(os.fsencode(path.resolve(strict=True)) + b"\0")
+        with path.open("rb") as source:
+            digest.update(hashlib.file_digest(source, "sha256").digest())
+    return digest.hexdigest()
+
+
+def _checkpoint_checkout(repo: Path, op: CheckpointOperation) -> None:
+    env = _bound_git_env()
+    rc, dirt, _ = _git_out(
+        repo,
+        "--no-optional-locks",
+        "status",
+        "--porcelain=v1",
+        "--untracked-files=all",
+        "--ignore-submodules=none",
+        env=env,
+    )
+    if rc or dirt:
+        raise GitError("checkpoint requires a clean index and working tree")
+    rc, branch, _ = _git_out(repo, "symbolic-ref", "--no-recurse", "HEAD", env=env)
+    if rc or branch != op.ref or not branch.startswith("refs/heads/"):
+        raise GitError("checkpoint branch changed")
+    if rev_parse_head(repo, env=env) != op.target:
+        raise GitError("checkpoint target changed")
+
+
+def _preserve_checkpoints(
+    repo: Path,
+    baseline: str | None,
+    publisher: CheckpointPublisher,
+    op: CheckpointOperation,
+    already_stamped: bool,
+) -> str:
+    # A single parent walk checks exact full identities, rejects merges and
+    # permits only one precommitted descendant of the admitted candidate.
+    chain = [op.baseline, op.claim, op.tests, op.candidate]
+    if op.target != op.candidate:
+        chain.append(op.target)
+    if baseline not in (op.baseline, op.claim) or op.expected not in chain[2:-1]:
+        raise GitError("checkpoint baseline or expected ref does not match the chain")
+    _checkpoint_checkout(repo, op)
+    rc, history, _ = _git_out(
+        repo, "log", "--format=%H %T %P", f"-{len(chain)}", "HEAD", "--", env=_bound_git_env()
+    )
+    rows = [row.split() for row in reversed(history.splitlines())]
+    if (
+        rc
+        or len(rows) != len(chain)
+        or any(len(row) < 2 or row[0] != sha for row, sha in zip(rows, chain))
+        or any(row[2:] != [parent] for row, parent in zip(rows[1:], chain))
+        or rows[0][1] != rows[1][1]
+        or rows[1][1] == rows[2][1]
+        or rows[2][1] == rows[3][1]
+    ):
+        raise GitError("checkpoint identities or claim, tests and candidate order changed")
+
+    def require_evidence() -> None:
+        evidence = publisher.evidence(op)
+        if (
+            not isinstance(evidence, CheckpointEvidence)
+            or evidence.operation != op
+            or evidence.tested != op.target
+            or evidence.reviewed != op.target
+        ):
+            raise GitError("checkpoint lacks exact test and review evidence")
+
+    def readback() -> CheckpointReadback:
+        result = publisher.readback(op)
+        if not isinstance(result, CheckpointReadback) or result.operation != op:
+            raise GitError("checkpoint operation readback unavailable or mismatched")
+        return result
+
+    require_evidence()
+    result = readback()
+    if not already_stamped and result.published is False and result.tip == op.expected:
+        _checkpoint_checkout(repo, op)
+        publisher.publish(op)
+        result = readback()
+    if result.published is not True or result.tip != op.target:
+        raise GitError("checkpoint publication or remote tip unconfirmed")
+    require_evidence()
+    _checkpoint_checkout(repo, op)
+    return op.target
+
+
 def finalize_commit(
     repo: Path,
     baseline: str | None,
     message: str,
     *,
+    finalization_mode: str = "legacy-squash",
+    checkpoint_publisher: CheckpointPublisher | None = None,
+    checkpoint_operation: CheckpointOperation | None = None,
+    checkpoint_stamped: bool = False,
     staged_validator: Callable[[], object] | None = None,
     committed_validator: Callable[[str, object], None] | None = None,
     exclude_paths: Sequence[str] = (),
 ) -> str | None:
-    """Collapse everything since `baseline` into ONE commit with `message`.
+    """Preserve an admitted chain or, by default, squash everything since `baseline`.
 
     bmad-build-auto now commits its own work at the end of each iteration (one
     commit for the dev pass, one for each follow-up review pass), while the
@@ -11594,6 +11745,25 @@ def finalize_commit(
     Returns the new HEAD sha, or None when there is nothing to finalize: no
     version control (`baseline` falsy or NO_VCS) or the tree already equals
     `baseline` (no skill commits and no bookkeeping delta)."""
+    if finalization_mode == "preserve-checkpoints":
+        if (
+            checkpoint_publisher is None
+            or checkpoint_operation is None
+            or staged_validator
+            or committed_validator
+            or exclude_paths
+        ):
+            raise GitError("checkpoint publisher or compatible publication contract required")
+        return _preserve_checkpoints(
+            repo, baseline, checkpoint_publisher, checkpoint_operation, checkpoint_stamped
+        )
+    if (
+        finalization_mode != "legacy-squash"
+        or checkpoint_operation is not None
+        or checkpoint_publisher is not None
+        or checkpoint_stamped
+    ):
+        raise GitError("invalid checkpoint finalization mode")
     if not baseline or baseline == "NO_VCS":
         return None
     original_head = rev_parse_head(repo)

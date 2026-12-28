@@ -9,6 +9,8 @@ breaking changes may land in a minor release.
 
 ### Added
 
+- Preserve exact commits during in-place finalization with an injected checkpoint
+  publisher. Keep `legacy-squash` as the default for `[scm] finalization_mode`.
 - Build up to `[scm] max_parallel` tickets at once in tickets mode under worktree
   isolation. Each ticket runs in its own worker run, worktree and agent session, is
   admitted once its `after` prerequisites have landed, and lands on the target in dispatch

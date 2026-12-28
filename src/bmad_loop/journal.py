@@ -18,7 +18,7 @@ import os
 import stat
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
@@ -41,6 +41,7 @@ from .platform_util import (
     link_like_stat,
     open_at,
     open_dir_confined,
+    pinned_root_identity,
     recorded_root_identity,
     require_root_pinned,
     stale_device_record,
@@ -537,7 +538,12 @@ def state_lock(run_dir: Path, *, blocking: bool = True) -> Iterator[None]:
             del _STATE_LOCK_LOCAL.path
 
 
-def save_state(run_dir: Path, state: RunState) -> None:
+def save_state(
+    run_dir: Path,
+    state: RunState,
+    *,
+    checkpoint_append: Callable[[RunState], None] | None = None,
+) -> None:
     """Atomically persist ``state`` as ``run_dir/state.json`` under :func:`state_lock`.
 
     The write goes through a descriptor on the run dir pinned to
@@ -577,8 +583,42 @@ def save_state(run_dir: Path, state: RunState) -> None:
     check-then-write, the residual :func:`path_is_confined` documents.
     """
     with state_lock(run_dir):
-        text = json.dumps(state.to_dict(), indent=2)
+        data = state.to_dict()
         record = state.run_dir_identity
+        if checkpoint_append is not None and (
+            state.finalization_mode != "preserve-checkpoints" or not state.checkpoint_version
+        ):
+            raise UnconfinedWriteError("checkpoint publication requires persisted intent")
+        if state.finalization_mode == "preserve-checkpoints":
+            # The same lock covers the version comparison and replacement.
+            # Publication itself is fenced at the destination by the publisher.
+            root = pinned_root_identity(run_dir)
+            if (
+                root is None
+                or not root.st_ino
+                or record != (root.st_dev, root.st_ino)
+                or type(state.checkpoint_version) is not int
+                or state.checkpoint_version < 0
+            ):
+                raise UnconfinedWriteError("invalid checkpoint state identity")
+            if state.checkpoint_version or (run_dir / STATE_FILE).exists():
+                saved = load_state(run_dir, pin=state)
+                if (
+                    type(saved.checkpoint_version) is not int
+                    or saved.checkpoint_version <= 0
+                    or saved.checkpoint_version != state.checkpoint_version
+                    or saved.run_id != state.run_id
+                    or saved.run_dir_identity != record
+                    or saved.finalization_mode != state.finalization_mode
+                    or saved.finalization_revision != state.finalization_revision
+                ):
+                    raise UnconfinedWriteError("checkpoint state changed before save")
+                if checkpoint_append is not None:
+                    # Only bounded publication and readback. No workflow, session
+                    # or operator wait may run under this transaction.
+                    checkpoint_append(saved)
+            data["checkpoint_version"] = state.checkpoint_version + 1
+        text = json.dumps(data, indent=2)
         if HANDLE_ANCHORED_WRITES:
             if record is None:
                 run_dir.mkdir(parents=True, exist_ok=True)
@@ -596,6 +636,8 @@ def save_state(run_dir: Path, state: RunState) -> None:
                 )
             try:
                 atomic_write_text_at(dir_fd, STATE_FILE, text)
+                if state.finalization_mode == "preserve-checkpoints":
+                    state.checkpoint_version += 1
             finally:
                 os.close(dir_fd)
             return
@@ -617,6 +659,8 @@ def save_state(run_dir: Path, state: RunState) -> None:
         try:
             require_root_pinned(run_dir, identity)
             atomic_replace(tmp, target)
+            if state.finalization_mode == "preserve-checkpoints":
+                state.checkpoint_version += 1
         except BaseException:
             with suppress(OSError):
                 tmp.unlink()

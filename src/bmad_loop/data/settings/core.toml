@@ -435,6 +435,12 @@ options_ref = "ISOLATION_MODES"
 default_ref = "ScmPolicy.isolation"
 description = "none: work in place on the checked-out branch (default) · worktree: run each story in its own git worktree, merge back to the target branch"
 [[section.field]]
+key = "finalization_mode"
+kind = "select"
+options_ref = "FINALIZATION_MODES"
+default_ref = "ScmPolicy.finalization_mode"
+description = "legacy-squash combines the session commits and local changes. preserve-checkpoints requires a clean in-place checkout and an injected trusted publisher with exact test and review evidence. The CLI has no publisher and refuses this mode before dispatch."
+[[section.field]]
 key = "branch_per"
 kind = "select"
 options_ref = "BRANCH_PER_MODES"

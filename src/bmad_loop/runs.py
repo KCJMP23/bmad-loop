@@ -5387,6 +5387,14 @@ def not_escalation_pause_message(run_id: str, paused_stage: str | None) -> str:
     return message
 
 
+def pending_checkpoints(state: RunState) -> list[StoryTask]:
+    """An unresolved publication may still change the ref, even after escalation."""
+    return [
+        task for task in state.tasks.values()
+        if task.checkpoint_operation is not None and task.phase != Phase.DONE
+    ]
+
+
 def escalation_resolvable(state: RunState) -> bool:
     """Whether a resolve path (re-arm, adopt, abandon) admits ``state``.
 
@@ -5403,6 +5411,8 @@ def escalation_resolvable(state: RunState) -> bool:
     resolve keeps stage-only admission. Any other stage (``environment``, a
     story gate, a checkpoint) keeps its refusal: a resolve that resumes would
     clear that pause and silently approve what it gates."""
+    if pending_checkpoints(state):
+        return False
     if state.paused_stage == PAUSE_ESCALATION:
         return True
     return bool(cleared_pause_escalation_keys(state))
@@ -7482,6 +7492,8 @@ def _rearm_escalation_locked(
     sentinel wedge, spec-less escalation, worktree isolation).
     """
     state = load_state(run_dir)
+    if pending_checkpoints(state):
+        raise RearmError("unresolved checkpoint publication prevents re-arm")
     if not escalation_resolvable(state):
         raise RearmError(not_escalation_pause_message(run_dir.name, state.paused_stage))
     key = story_key or default_escalation_key(state)
@@ -8415,6 +8427,8 @@ def reverify_refusal(
 
     Any git fault refuses: this decides whether a replay may claim the tree.
     """
+    if pending_checkpoints(state):
+        return "unresolved checkpoint publication prevents re-verification"
     run_id = state.run_id
     rearm_hint = f"`bmad-loop resolve {run_id}`"
     refusal = _reverify_task_refusal(

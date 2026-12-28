@@ -57,6 +57,7 @@ STORIES_SOURCES = {"sprint-status", "stories", "tickets"}
 # sessions run the thorough review.
 TICKETS_MARK_DONE_MODES = {"auto", "never"}
 TICKETS_THOROUGH_REVIEW_MODES = {"never", "high-risk", "always"}
+FINALIZATION_MODES = {"legacy-squash", "preserve-checkpoints"}
 ISOLATION_MODES = {"none", "worktree"}
 BRANCH_PER_MODES = {"story", "run"}
 MERGE_STRATEGIES = {"ff", "merge", "squash"}
@@ -774,6 +775,7 @@ class ScmPolicy:
     # worktree; worktree_seed adds extra project-specific paths on top.
     seed_adapter_defaults: bool = True
     worktree_seed: tuple[str, ...] = ()
+    finalization_mode: str = "legacy-squash"
 
     def __post_init__(self) -> None:
         # branch_per="run" shares a single branch across every unit in the run;
@@ -1451,6 +1453,9 @@ def loads(text: str, plugin_schemas: dict[str, Any] | None = None) -> Policy:
     if not all(isinstance(s, str) for s in raw_seed):
         raise PolicyError(f"scm.worktree_seed entries must be strings: got {list(raw_seed)!r}")
     scm = ScmPolicy(
+        finalization_mode=_typed_str(
+            scm_d, "scm", "finalization_mode", ScmPolicy.finalization_mode
+        ),
         isolation=_typed_str(scm_d, "scm", "isolation", ScmPolicy.isolation),
         branch_per=_typed_str(scm_d, "scm", "branch_per", ScmPolicy.branch_per),
         target_branch=_typed_str(scm_d, "scm", "target_branch", ScmPolicy.target_branch),
@@ -1478,6 +1483,11 @@ def loads(text: str, plugin_schemas: dict[str, Any] | None = None) -> Policy:
         ),
         worktree_seed=tuple(raw_seed),
     )
+    if scm.finalization_mode not in FINALIZATION_MODES:
+        raise PolicyError(
+            f"scm.finalization_mode must be one of {sorted(FINALIZATION_MODES)}: "
+            f"got {scm.finalization_mode!r}"
+        )
     if scm.isolation not in ISOLATION_MODES:
         raise PolicyError(
             f"scm.isolation must be one of {sorted(ISOLATION_MODES)}: got {scm.isolation!r}"
@@ -1937,6 +1947,7 @@ clean_tmp = true             # let engine plugins clean their /tmp scratch on fi
 # Source-control isolation + merge-back. Defaults reproduce today's behavior:
 # work happens in place on the checked-out branch, with no branches.
 isolation = "none"           # none | worktree
+finalization_mode = "legacy-squash"  # preserve-checkpoints requires an injected trusted publisher
 branch_per = "story"         # story | run (worktree mode only; "run" forces delete_branch = false)
 target_branch = ""           # "" = the branch checked out at run start
 merge_strategy = "merge"     # ff | merge | squash (worktree mode: how a unit is composed onto the latest target in its integration candidate before the target fast-forwards; sweep bundles merge directly)

@@ -812,6 +812,8 @@ class StoryTask:
     # chain does (#860). False = bound, degraded, or legacy state (fail closed).
     dispatched_spec_absent: bool = False
     commit_sha: str | None = None
+    # The immutable, externally admitted append. Never derive this from HEAD on resume.
+    checkpoint_operation: dict[str, str] | None = None
     # the external, human-only actions this story still owes when it parks at
     # Phase.AWAITING_OPERATOR — one free-text instruction per entry, as the dev
     # session enumerated them in the spec's `operator_actions:` frontmatter.
@@ -1342,6 +1344,7 @@ class StoryTask:
                 else None
             ),
             "commit_sha": self.commit_sha,
+            "checkpoint_operation": self.checkpoint_operation,
             "operator_actions": self.operator_actions,
             "defer_reason": self.defer_reason,
             "env_fault_site": self.env_fault_site,
@@ -1662,6 +1665,7 @@ class StoryTask:
             dispatched_spec_file=d.get("dispatched_spec_file"),
             dispatched_spec_snapshot=dispatched_spec_snapshot,
             commit_sha=d.get("commit_sha"),
+            checkpoint_operation=d.get("checkpoint_operation"),
             operator_actions=[str(a) for a in d.get("operator_actions", [])],
             defer_reason=d.get("defer_reason"),
             env_fault_site=d.get("env_fault_site"),
@@ -1917,6 +1921,9 @@ class RunState:
     # `documents.py`'s `--json` projection (schema 1).
     run_dir_identity: tuple[int, int] | None = None
     policy_snapshot: dict[str, Any] = field(default_factory=dict)
+    finalization_mode: str = ""
+    finalization_revision: str = ""
+    checkpoint_version: int = 0
     # SECONDARY copy of the host-exec baseline (#498) — runsetup.config_digest over
     # the agent-writable config that reaches HOST code execution: verify commands,
     # the resolved launch binary/args/env, the plugin allowlist (#461 point 4).
@@ -2360,6 +2367,9 @@ class RunState:
             "code_root_restamp_pending": self.code_root_restamp_pending,
             "accept_baseline": self.accept_baseline,
             "run_dir_identity": _identity_record_to(self.run_dir_identity),
+            "finalization_mode": self.finalization_mode,
+            "finalization_revision": self.finalization_revision,
+            "checkpoint_version": self.checkpoint_version,
             "started_at": self.started_at,
             "policy_snapshot": self.policy_snapshot,
             "trusted_config_digest": self.trusted_config_digest,
@@ -2429,6 +2439,9 @@ class RunState:
             code_root_restamp_pending=bool(d.get("code_root_restamp_pending", False)),
             accept_baseline=bool(d.get("accept_baseline", False)),
             run_dir_identity=_identity_record_from(d.get("run_dir_identity")),
+            finalization_mode=d.get("finalization_mode", ""),
+            finalization_revision=d.get("finalization_revision", ""),
+            checkpoint_version=d.get("checkpoint_version", 0),
             started_at=d["started_at"],
             policy_snapshot=d.get("policy_snapshot", {}),
             trusted_config_digest=str(d.get("trusted_config_digest", "")),

@@ -19,7 +19,7 @@ import signal
 import sys
 import time
 import traceback
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from enum import StrEnum
 from pathlib import Path
 from stat import S_ISREG
@@ -91,7 +91,7 @@ from .install import (
     required_review_skill_names,
     user_root_skill_ids,
 )
-from .journal import SELF_MINTED_FIELDS, Journal, load_state, save_state
+from .journal import SELF_MINTED_FIELDS, STATE_FILE, Journal, load_state, save_state
 from .model import (
     ENV_FAULT_SITE_DISPATCH_PREFIX,
     PAUSE_ENVIRONMENT,
@@ -118,6 +118,7 @@ from .platform_util import (
     atomic_write_text,
     atomic_write_text_confined,
     make_dirs_confined,
+    pinned_root_identity,
     require_root_pinned,
     retrying_unlink,
     safe_segment,
@@ -132,7 +133,7 @@ from .plugins import (
     Refusal,
     TicketView,
 )
-from .policy import Policy
+from .policy import Policy, PolicyError
 from .recovery_flow import OwnedPlanWriter, RecoveryFlow
 from .runs import (
     StateRootError,
@@ -149,6 +150,7 @@ from .runs import (
     mount_root_identity,
     nested_sweep_runs,
     owner_run_dir,
+    pending_checkpoints,
     pinned_state_env,
     read_pid,
     read_stop_request_mode,
@@ -1060,6 +1062,7 @@ class Engine:
         registry: PluginRegistry | None = None,
         retro_adapter: CodingCLIAdapter | None = None,
         plugin_grants: GrantSet = GrantSet.empty(),
+        checkpoint_publisher: verify.CheckpointPublisher | None = None,
     ):
         self.paths = paths
         # where code+git work + artifact reads happen. isolation="none" (today's
@@ -1087,6 +1090,8 @@ class Engine:
                 owned.journal = journal
                 seen_adapters.append(owned)
         self.state = state
+        self._checkpoint_append: Callable[[RunState], None] | None = None
+        self._bind_finalization(checkpoint_publisher)
         self.max_stories = max_stories
         self.epic_filter = epic_filter
         self.story_filter = story_filter
@@ -5745,6 +5750,167 @@ class Engine:
             return
         self._commit(task)
 
+    def _bind_finalization(self, publisher: verify.CheckpointPublisher | None) -> None:
+        scm = self.policy.scm
+        mode = scm.finalization_mode
+        state = self.state
+        self._checkpoint_publisher = publisher
+        pending = pending_checkpoints(state)
+        if pending and (len(pending) != 1 or pending[0].phase != Phase.COMMITTING):
+            raise PolicyError("unresolved checkpoint publication prevents dispatch or restart")
+        if state.finalization_mode and state.finalization_mode != mode:
+            raise PolicyError("checkpoint finalization mode changed on resume")
+        if mode == "legacy-squash":
+            if (
+                publisher is not None
+                or state.finalization_revision
+                or state.checkpoint_version
+                or any(t.checkpoint_operation is not None for t in state.tasks.values())
+            ):
+                raise PolicyError("checkpoint run cannot fall back to squash")
+            state.finalization_mode = mode
+            return
+        if (
+            mode != "preserve-checkpoints"
+            or scm.isolation != "none"
+            or scm.max_parallel != 1
+            or scm.rollback_on_failure
+            or self.paths.shared_store is not None
+            or self.policy.tickets.mark_done != "never"
+            or state.accept_baseline
+            or state.run_type != "story"
+            or state.worker_of
+            or bool(state.workers)
+            or any(t.worktree_path or t.adopt_pending for t in state.tasks.values())
+        ):
+            raise PolicyError("checkpoint mode requires in-place execution without automatic writes")
+        if publisher is None or not all(
+            callable(getattr(publisher, method, None))
+            for method in ("supports", "operation", "readback", "publish", "evidence")
+        ):
+            raise PolicyError("checkpoint mode requires a trusted publisher")
+        try:
+            revision = verify.checkpoint_revision()
+            approved = publisher.supports(revision)
+        except RunStopped:
+            raise
+        except Exception as exc:
+            raise PolicyError("checkpoint capability unavailable") from exc
+        if approved is not True:
+            raise PolicyError("checkpoint build unsupported")
+        if state.finalization_mode or state.tasks or (self.run_dir / STATE_FILE).exists():
+            if type(state.checkpoint_version) is not int or state.checkpoint_version <= 0:
+                raise PolicyError("invalid saved checkpoint version")
+            if state.finalization_mode != mode or state.finalization_revision != revision:
+                raise PolicyError("checkpoint run lacks matching mode and revision")
+        state.finalization_mode = mode
+        state.finalization_revision = revision
+        self._check_checkpoint_root()
+
+    def _check_checkpoint_root(self) -> None:
+        identity = pinned_root_identity(self.run_dir)
+        if (
+            identity is None
+            or not identity.st_ino
+            or self.state.run_dir_identity != (identity.st_dev, identity.st_ino)
+        ):
+            raise PolicyError("checkpoint run directory identity unavailable or changed")
+
+    def _check_checkpoint_state(self, task: StoryTask, saved: RunState | None = None) -> None:
+        """Check the task and intent again under the publication lock after pre_commit."""
+        self._check_checkpoint_root()
+        if saved is None:
+            saved = load_state(self.run_dir, pin=self.state)
+        prior = saved.tasks.get(task.story_key)
+        if (
+            saved.run_id != self.state.run_id
+            or type(saved.checkpoint_version) is not int
+            or saved.checkpoint_version <= 0
+            or saved.checkpoint_version != self.state.checkpoint_version
+            or saved.run_dir_identity != self.state.run_dir_identity
+            or saved.finalization_mode != self.state.finalization_mode
+            or saved.finalization_revision != self.state.finalization_revision
+            or prior is None
+            or prior.phase != task.phase
+            or prior.commit_sha != task.commit_sha
+            or prior.baseline_commit != task.baseline_commit
+            or prior.checkpoint_operation != task.checkpoint_operation
+        ):
+            raise RunPaused("checkpoint run state changed", PAUSE_ESCALATION, task.story_key)
+
+    def _checkpoint_intent(self, task: StoryTask) -> verify.CheckpointOperation:
+        publisher = self._checkpoint_publisher
+        if (
+            publisher is None
+            or task.operator_actions
+            or task.worktree_path
+            or task.dw_ids
+            or task.adopt_pending
+            or task.ticket_done_pending
+            or task.ticket_commit_pending
+            or task.ticket_park_pending
+            or self._declared_deferred_ids(task)
+            or self._unit_commit_excluded_paths(task)
+        ):
+            raise verify.GitError("checkpoint mode refuses pending bookkeeping or legacy replay")
+        try:
+            revision = verify.checkpoint_revision()
+            supported = publisher.supports(revision)
+            op = publisher.operation()
+        except RunStopped:
+            raise
+        except Exception as exc:
+            raise verify.GitError("checkpoint admission unavailable") from exc
+        if (
+            supported is not True
+            or revision != self.state.finalization_revision
+            or not isinstance(op, verify.CheckpointOperation)
+            or not all(isinstance(v, str) and v.strip() for v in asdict(op).values())
+            or op.run_id != self.state.run_id
+            or op.story_key != task.story_key
+            or task.baseline_commit not in (op.baseline, op.claim)
+            or (
+                task.commit_sha is not None
+                and (task.phase != Phase.COMMITTING or task.commit_sha != op.target)
+            )
+        ):
+            raise verify.GitError("checkpoint admission does not match this run and task")
+        return op
+
+    def _publish_checkpoint(self, task: StoryTask, message: str) -> str:
+        operation = self._checkpoint_intent(task)
+        if task.checkpoint_operation != asdict(operation):
+            raise verify.GitError("checkpoint operation changed or missing on resume")
+
+        def append(saved: RunState) -> None:
+            self._check_checkpoint_state(task, saved)
+            try:
+                sha = verify.finalize_commit(
+                    self.workspace.root,
+                    task.baseline_commit,
+                    message,
+                    finalization_mode=self.policy.scm.finalization_mode,
+                    checkpoint_publisher=self._checkpoint_publisher,
+                    checkpoint_operation=operation,
+                    checkpoint_stamped=task.commit_sha is not None,
+                )
+            except (RunStopped, RunPaused, verify.GitError):
+                raise
+            except Exception as exc:
+                # Transport messages can contain credentials.
+                raise verify.GitError(f"checkpoint publisher failed ({type(exc).__name__})") from exc
+            if sha != operation.target:
+                raise verify.GitError("checkpoint target was not confirmed")
+
+        # Publish only after the locked save compares the persisted operation.
+        # A lost reply leaves COMMITTING resumable with exactly that operation.
+        self._checkpoint_append = append
+        try:
+            self._save()
+        finally:
+            self._checkpoint_append = None
+        return operation.target
+
     def _commit(self, task: StoryTask) -> None:
         # pre_commit_gate: the unconditional workflow-injection point before a
         # commit, on every path here (review-converged, skip-review, and the
@@ -5762,19 +5928,33 @@ class Engine:
         task.gate_started_at = time.time()
         if self._run_workflows("pre_commit_gate", task, task.review_cycle):
             return
+        if self._checkpoint_publisher is not None:
+            # Pin the entire operation in the first COMMITTING save. The replay
+            # path must never create an intent from a later branch tip.
+            self._check_checkpoint_state(task)
+            try:
+                operation = self._checkpoint_intent(task)
+                if task.checkpoint_operation is not None:
+                    raise verify.GitError("checkpoint operation already pending")
+            except verify.GitError as exc:
+                self._escalate(task, str(exc))
+                raise
+            task.checkpoint_operation = asdict(operation)
         advance(task, Phase.COMMITTING)
         task.salvage_refile_pending = False
         # Latched in the COMMITTING save itself, so no crash window between here
         # and the mark after landing can lose it.
-        self._latch_post_landing_writes(task)
+        if self._checkpoint_publisher is None:
+            self._latch_post_landing_writes(task)
         self._save()
         self._finalize_commit_phase(task)
 
     def _finalize_commit_phase(self, task: StoryTask) -> None:
         """Drive an already-COMMITTING task to DONE: regenerate the message,
         emit ``pre_commit`` (rewrite honored; a pause veto escalates —
-        COMMITTING→ESCALATED is legal), squash via ``finalize_commit``, stamp
-        ``commit_sha``, advance to DONE.
+        COMMITTING→ESCALATED is legal), finalize and stamp ``commit_sha``.
+        Preservation mode requires the saved operation and exact remote evidence
+        on every entry. It cannot enter the legacy bookkeeping or replay paths.
 
         Precondition: ``task.phase == COMMITTING`` and that phase is PERSISTED
         (the gate+advance+save in ``_commit``, or a resume that found it on
@@ -5785,7 +5965,7 @@ class Engine:
         budget, and a blocking failure would need an illegal
         COMMITTING→DEFERRED move (#115).
 
-        Re-drive contract: safe to call again after a host death anywhere
+        Legacy re-drive contract: safe to call again after a host death anywhere
         inside it. ``finalize_commit`` is content-idempotent across both crash
         states — pre-squash (skill commit chain above baseline) squashes
         normally; post-squash (squashed commit at HEAD, clean tree)
@@ -5794,6 +5974,8 @@ class Engine:
         record regenerated across midnight carries a new ``parked_at``).
         ``commit_sha`` is stamped only here and is write-only (never routing),
         so the empty persisted value is harmless."""
+        if self._checkpoint_publisher is not None:
+            self._check_checkpoint_state(task)
         message = self._commit_message(task)
         # pre_commit: a plugin may rewrite the commit message or escalate (pause).
         # A defer/skip veto would have to unwind a COMMITTING task (no legal move
@@ -5816,52 +5998,55 @@ class Engine:
         park_record: tuple[Path, str | None] | None = None
         plan_undo: object | None = None
         try:
-            self._close_declared_deferred(task, snapshot)
-            # A parked story's record rides this same commit (#356): written into
-            # the workspace ahead of the `git add -A`, it reaches every clone the
-            # story's commit does — including through the worktree merge-back.
-            park_record = self._write_park_record(task)
-            # The work source's own terminal write to the unit's plan (tickets
-            # mode marks `done`) rides the commit the same way; base: none.
-            plan_undo = self._terminal_plan_write(task)
-
-            # bmad-build-auto commits its own work each iteration; the orchestrator
-            # squashes that chain plus its uncommitted bookkeeping back onto the
-            # pre-dev baseline as one commit carrying `message`. None means there
-            # was nothing to finalize (NO_VCS, or the tree already at baseline).
-            def validate_staged_publication() -> object:
-                return self._worktree_flow.validate_staged_publication(task, self.workspace.paths)
-
-            def validate_committed_publication(revision: str, staged_snapshot: object) -> None:
-                self._worktree_flow.validate_committed_publication(
-                    task, self.workspace.paths, revision, staged_snapshot
-                )
-
-            staged_validator = (
-                validate_staged_publication if task.dw_ids and task.worktree_path else None
-            )
-            committed_validator = (
-                validate_committed_publication if task.dw_ids and task.worktree_path else None
-            )
-            legacy_commit_replay = bool(
-                task.dw_ids
-                and task.worktree_path
-                and task.artifact_tracked_source_oids is None
-                and task.artifact_payload is not None
-                and task.commit_sha is not None
-                and verify.rev_parse_head(self.workspace.root) == task.commit_sha
-            )
-            if legacy_commit_replay:
-                sha = task.commit_sha
+            if self._checkpoint_publisher is not None:
+                sha = self._publish_checkpoint(task, message)
             else:
-                sha = verify.finalize_commit(
-                    self.workspace.root,
-                    task.baseline_commit,
-                    message,
-                    staged_validator=staged_validator,
-                    committed_validator=committed_validator,
-                    exclude_paths=self._unit_commit_excluded_paths(task),
+                self._close_declared_deferred(task, snapshot)
+                # A parked story's record rides this same commit (#356): written into
+                # the workspace ahead of the `git add -A`, it reaches every clone the
+                # story's commit does — including through the worktree merge-back.
+                park_record = self._write_park_record(task)
+                # The work source's own terminal write to the unit's plan (tickets
+                # mode marks `done`) rides the commit the same way; base: none.
+                plan_undo = self._terminal_plan_write(task)
+
+                # bmad-build-auto commits its own work each iteration; the orchestrator
+                # squashes that chain plus its uncommitted bookkeeping back onto the
+                # pre-dev baseline as one commit carrying `message`. None means there
+                # was nothing to finalize (NO_VCS, or the tree already at baseline).
+                def validate_staged_publication() -> object:
+                    return self._worktree_flow.validate_staged_publication(task, self.workspace.paths)
+
+                def validate_committed_publication(revision: str, staged_snapshot: object) -> None:
+                    self._worktree_flow.validate_committed_publication(
+                        task, self.workspace.paths, revision, staged_snapshot
+                    )
+
+                staged_validator = (
+                    validate_staged_publication if task.dw_ids and task.worktree_path else None
                 )
+                committed_validator = (
+                    validate_committed_publication if task.dw_ids and task.worktree_path else None
+                )
+                legacy_commit_replay = bool(
+                    task.dw_ids
+                    and task.worktree_path
+                    and task.artifact_tracked_source_oids is None
+                    and task.artifact_payload is not None
+                    and task.commit_sha is not None
+                    and verify.rev_parse_head(self.workspace.root) == task.commit_sha
+                )
+                if legacy_commit_replay:
+                    sha = task.commit_sha
+                else:
+                    sha = verify.finalize_commit(
+                        self.workspace.root,
+                        task.baseline_commit,
+                        message,
+                        staged_validator=staged_validator,
+                        committed_validator=committed_validator,
+                        exclude_paths=self._unit_commit_excluded_paths(task),
+                    )
             task.commit_sha = sha or task.baseline_commit
             # the corrected spec is now durable in HEAD; later attempts need no
             # special preservation, so drop the re-drive latch. The restored diff
@@ -5908,6 +6093,9 @@ class Engine:
         # after the merge-back. The commit-time rows below are journaled either
         # way, exactly as before the split.
         advance(task, Phase.BUILT if task.worktree_path else task.landing_phase)
+        if self._checkpoint_publisher is not None:
+            # A failed terminal save must leave no success announcement to replay.
+            self._save()
         if task.operator_actions:
             # The durable record of what a human owes: the actions themselves,
             # not just a count, because the journal and the spec frontmatter are
@@ -5926,7 +6114,8 @@ class Engine:
         else:
             self.journal.append("story-done", story_key=task.story_key, commit=task.commit_sha)
         self._emit("post_commit", task)
-        self._save()
+        if self._checkpoint_publisher is None:
+            self._save()
         # In place the code is on the target now; under isolation it lands with
         # the merge-back (`WorktreeFlow.integrate_unit`), which makes this call.
         if not task.worktree_path:
@@ -9093,6 +9282,10 @@ class Engine:
         rollback's `reset --hard` delete an added ledger that the restore then
         never recreates. A stray file beats data loss. A commit that fails or
         finds nothing to commit rolls the pending entry back."""
+        if self._checkpoint_publisher is not None:
+            # Only the admitted chain may advance HEAD. Any ledger dirt stays
+            # visible to the finalizer, which refuses it without staging.
+            return
         rel, fault = self._ledger_rel()
         if fault is not None:
             self.journal.append(
@@ -10183,6 +10376,10 @@ class Engine:
         *,
         commit_engine_ledger: bool = False,
     ) -> SessionResult:
+        if self._checkpoint_publisher is not None:
+            if pending_checkpoints(self.state):
+                raise RunPaused("unresolved checkpoint publication", PAUSE_ESCALATION, task.story_key)
+            self._bind_finalization(self._checkpoint_publisher)
         # A session may change the environment a probe pass vouched for, so no
         # pass survives a launch (DW-523) — nor a green verify pass (#1002).
         self._env_probes_fresh_root = None
@@ -14059,7 +14256,10 @@ class Engine:
                 task.clock_close(now)
             else:
                 task.clock_bank(now)
-        save_state(self.run_dir, self.state)
+        if self._checkpoint_append is None:
+            save_state(self.run_dir, self.state)
+        else:
+            save_state(self.run_dir, self.state, checkpoint_append=self._checkpoint_append)
 
     def _work_clock_open(self, task: StoryTask, *, restart: bool) -> None:
         """Open ``task``'s worked-time clock as the engine starts driving it.
